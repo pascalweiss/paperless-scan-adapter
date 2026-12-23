@@ -6,7 +6,7 @@ image:
   # version lives in Chart.yaml alone. A tag pinned here silently outranks
   # appVersion, which is how chart 0.2.2 shipped while still running the 0.2.1
   # image. Set it only to deliberately run a version other than the chart's.
-  tag: "0.3.0"
+  tag: "0.4.0"
   pullPolicy: Always
 
 imagePullSecrets: []
@@ -60,6 +60,11 @@ config:
     PAPERLESS_API_URL: "http://paperless-ngx.paperless-ngx.svc.cluster.local:8000"
     SCAN_FOLDER_PATH: "/mnt/scan/scan"
     ARCHIVE_FOLDER_PATH: "/mnt/scan/scan/archive"
+    # Uploaded scans are kept here and deleted after PROCESSED_RETENTION_DAYS (at least 1).
+    PROCESSED_FOLDER_PATH: "/mnt/scan/scan/processed"
+    PROCESSED_RETENTION_DAYS: "14"
+    # Files that never became a valid PDF. Never pruned, they need a human.
+    FAILED_FOLDER_PATH: "/mnt/scan/scan/failed"
     # On the share so it survives a pod restart, outside SCAN_FOLDER_PATH.
     RETRY_STATE_PATH: "/mnt/scan/.paperless-scan-adapter-state.json"
     LOG_LEVEL: "INFO"

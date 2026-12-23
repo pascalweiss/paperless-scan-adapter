@@ -23,7 +23,19 @@ class RetryStateTestCase(unittest.TestCase):
         self.pdf.parent.mkdir()
         self.pdf.write_bytes(b'%PDF-1.4 truncated')
 
-        patcher = mock.patch.object(scan_adapter, 'RETRY_STATE_PATH', self.state_path)
+        self.archive = self.pdf.parent / 'archive'
+        self.processed = self.pdf.parent / 'processed'
+        self.failed = self.pdf.parent / 'failed'
+
+        patcher = mock.patch.multiple(
+            scan_adapter,
+            RETRY_STATE_PATH=self.state_path,
+            SCAN_FOLDER_PATH=self.pdf.parent,
+            ARCHIVE_FOLDER_PATH=self.archive,
+            PROCESSED_FOLDER_PATH=self.processed,
+            FAILED_FOLDER_PATH=self.failed,
+            health=scan_adapter.HealthState(),
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
         self.restart()
@@ -32,6 +44,7 @@ class RetryStateTestCase(unittest.TestCase):
     def restart(self):
         """Forget everything a new process would not know."""
         scan_adapter.retry_state.clear()
+        scan_adapter.uploaded_files.clear()
         scan_adapter.persisted_retry_state = None
 
     def fail_validation(self, times):
@@ -54,7 +67,7 @@ class RetryStateTest(RetryStateTestCase):
         self.assertIn('Attempting validation retry 4/', logs.output[0])
         self.assertEqual(scan_adapter.retry_state[str(self.pdf)]['retry_count'], 4)
 
-    def test_replaced_file_starts_over_and_is_not_deleted(self):
+    def test_replaced_file_starts_over_and_is_kept(self):
         self.fail_validation(scan_adapter.VALIDATION_RETRY_COUNT)
         self.restart()
         self.pdf.write_bytes(b'%PDF-1.4 another truncated scan')
@@ -107,7 +120,7 @@ class RetryStateTest(RetryStateTestCase):
             scan_adapter.process_pdf_file(self.pdf, self.pdf.stat())
         upload.assert_called_once_with(self.pdf)
 
-    def test_exhausted_count_deletes_a_file_that_is_still_invalid(self):
+    def test_exhausted_count_gives_up_on_a_file_that_is_still_invalid(self):
         self.fail_validation(scan_adapter.VALIDATION_RETRY_COUNT)
         self.assertTrue(scan_adapter.process_pdf_file(self.pdf, self.pdf.stat()))
         self.assertFalse(self.pdf.exists())
@@ -122,7 +135,7 @@ class RetryStateTest(RetryStateTestCase):
         self.assertEqual(scan_adapter.retry_state[str(self.pdf)], before)
 
 
-class MainLoopTest(RetryStateTestCase):
+class MainLoopTestCase(RetryStateTestCase):
     """main() itself, stopped after a number of polls."""
 
     def run_main(self, polls):
@@ -135,7 +148,6 @@ class MainLoopTest(RetryStateTestCase):
 
         with mock.patch.multiple(
             scan_adapter,
-            SCAN_FOLDER_PATH=self.pdf.parent,
             PAPERLESS_ADMIN_PASSWORD='dummy',
             MIN_FILE_AGE_SECONDS=0,
             start_health_server=mock.DEFAULT,
@@ -146,6 +158,8 @@ class MainLoopTest(RetryStateTestCase):
                 scan_adapter.main()
         return '\n'.join(logs.output)
 
+
+class MainLoopTest(MainLoopTestCase):
     def test_restart_continues_the_count_and_drops_vanished_files(self):
         self.fail_validation(3)
         gone = str(self.pdf.parent / 'gone.pdf')
