@@ -28,9 +28,9 @@ once its size and mtime have been unchanged for `MIN_FILE_AGE_SECONDS` (default 
 finished scan is picked up 15 to 30 seconds after its last write.
 
 A PDF without an end-of-file marker is validated again with exponential backoff
-(`VALIDATION_RETRY_BASE_WAIT_SECONDS`) and deleted after `VALIDATION_RETRY_COUNT` failed
-attempts, following one last check. A file that cannot be read (a share error) is logged and
-tried again on the next scan; it uses up no attempt and is never deleted for it. The attempt count and the next retry time are kept in a JSON file at
+(`VALIDATION_RETRY_BASE_WAIT_SECONDS`) and moved to the failed folder after
+`VALIDATION_RETRY_COUNT` failed attempts, following one last check. A file that cannot be read (a share error) is logged and
+tried again on the next scan; it uses up no attempt. The attempt count and the next retry time are kept in a JSON file at
 `RETRY_STATE_PATH` (default `/mnt/scan/.paperless-scan-adapter-state.json`), so a pod restart
 continues the count instead of starting over:
 
@@ -41,6 +41,32 @@ continues the count instead of starting over:
   that were validated, so a new file under an old name starts from zero.
 - A missing or unreadable state file means starting empty, and a failed write is logged as a
   warning. Neither stops the adapter.
+
+## Where a Scan Ends Up
+
+No scan is deleted when it is handled, it moves to one of three folders:
+
+| Outcome | Setting | Default | Pruned |
+|---|---|---|---|
+| Paperless accepted the upload | `PROCESSED_FOLDER_PATH` | `/mnt/scan/scan/processed` | after `PROCESSED_RETENTION_DAYS` (default 14, at least 1) |
+| The upload failed for good | `ARCHIVE_FOLDER_PATH` | `/mnt/scan/scan/archive` | never |
+| The file never became a valid PDF | `FAILED_FOLDER_PATH` | `/mnt/scan/scan/failed` | never |
+
+All of them are set in the Helm values under `config.data`.
+
+- **Uploaded scans are kept** because an accepted upload only means that Paperless queued a
+  consume task. When Paperless is killed while it processes a scan, the document is lost there.
+  To import it again, copy the file from the processed folder back into the scan folder.
+- An empty (0 byte) file is the exception: it is taken for a transfer that has not started,
+  stays in the scan folder and is not counted.
+- The retention period starts with the move, not with the scan. The adapter prunes at startup
+  and then every hour, and deletes only PDFs directly in the processed folder.
+- Only PDFs directly in `SCAN_FOLDER_PATH` are read, never its subfolders, so the three folders
+  may sit inside it. When overriding `SCAN_FOLDER_PATH`, override all three as well.
+- When an uploaded scan cannot be moved, it stays in the scan folder and only the move is
+  repeated. That is remembered in memory, so a restart in this state uploads it once more.
+- The adapter exits at startup when two of the four paths are the same or the retention period
+  is below one day.
 
 ## Health Endpoint
 
@@ -55,10 +81,11 @@ daemon thread, so it keeps answering even while the worker is busy or blocked.
 
 `/metrics` exposes the same state in the Prometheus text format, prefixed
 `paperless_scan_adapter_`: `alive`, `ready`, `seconds_since_last_beat`,
-`uptime_seconds`, `uploads_total` and `upload_failures_total`. The failure counter is
-the one that cannot be seen any other way: when an upload fails for good the adapter
-moves the file to the archive folder and carries on, so the document silently never
-reaches Paperless.
+`uptime_seconds`, `uploads_total`, `upload_failures_total` and
+`validation_failures_total`. The two failure counters show what cannot be seen any other
+way: when an upload or a validation fails for good, the adapter moves the file to the
+archive or the failed folder and carries on, so the document silently never reaches
+Paperless.
 
 A `ClusterIP` Service is enabled by default to give Prometheus a stable target. Nothing
 else talks to this workload.
@@ -82,8 +109,8 @@ the longest single blocking call (the 60s upload timeout).
 is not a failure, it is a dependency that has not arrived yet. The adapter retries with
 capped exponential backoff and reports `alive` but not `ready` meanwhile. Exiting would
 only hand the same wait back to Kubernetes, inflate the restart counter and delay the
-start by the CrashLoopBackOff. A missing `PAPERLESS_ADMIN_PASSWORD` still exits
-immediately, because no amount of retrying fixes a configuration error.
+start by the CrashLoopBackOff. A missing `PAPERLESS_ADMIN_PASSWORD` or an invalid folder
+or retention setting still exits immediately, because no amount of retrying fixes a configuration error.
 
 ## GitLab CI Pipeline
 
