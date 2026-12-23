@@ -5,6 +5,7 @@ This repository contains the Python based Paperless Scan Adapter together with a
 ## Repository Layout
 
 - `src/` – Python sources for the adapter.
+- `tests/` – Unit tests, run by the CI job `unit-tests`.
 - `Dockerfile` – Builds the runtime image used by Kubernetes.
 - `helm/` – Helm chart that mirrors the configuration from the original example manifests used during the initial deployment.
 - `run/` – Utility scripts invoked by the CI pipeline (and available for local use).
@@ -19,6 +20,27 @@ The chart defaults match the example deployment:
 - Additional knobs are exposed for image overrides, image pull secrets, resources, and optional namespace/service creation.
 
 Render values with `helm show values ./helm` and override them through your GitOps repository (e.g. Flux `HelmRelease`).
+
+## Polling and Validation Retries
+
+The scan folder is polled every `SCAN_INTERVAL_SECONDS` (default 15). A file is opened only
+once its size and mtime have been unchanged for `MIN_FILE_AGE_SECONDS` (default 15), so a
+finished scan is picked up 15 to 30 seconds after its last write.
+
+A PDF without an end-of-file marker is validated again with exponential backoff
+(`VALIDATION_RETRY_BASE_WAIT_SECONDS`) and deleted after `VALIDATION_RETRY_COUNT` failed
+attempts, following one last check. A file that cannot be read (a share error) is logged and
+tried again on the next scan; it uses up no attempt and is never deleted for it. The attempt count and the next retry time are kept in a JSON file at
+`RETRY_STATE_PATH` (default `/mnt/scan/.paperless-scan-adapter-state.json`), so a pod restart
+continues the count instead of starting over:
+
+- The file lives on the share but outside `SCAN_FOLDER_PATH`. Keep it there when overriding
+  the path; its directory has to exist and be writable, because it is replaced atomically
+  through a `.tmp` file beside it.
+- An entry is dropped when its PDF is gone or when its size or mtime differ from the ones
+  that were validated, so a new file under an old name starts from zero.
+- A missing or unreadable state file means starting empty, and a failed write is logged as a
+  warning. Neither stops the adapter.
 
 ## Health Endpoint
 
@@ -65,11 +87,12 @@ immediately, because no amount of retrying fixes a configuration error.
 
 ## GitLab CI Pipeline
 
-The pipeline defined in `.gitlab-ci.yml` performs three jobs:
+The pipeline defined in `.gitlab-ci.yml` performs four jobs, the tests first so that a failure publishes nothing:
 
 1. `build-docker-image` – uses `run/build_and_push.sh` to build with Podman and push to `${DOCKER_REGISTRY}/${IMAGE_NAME}:${TAG}`.
 2. `build-helm-chart` – packages the chart from `helm/` and pushes it to `${HELM_REPO}` via `run/helm_package.sh` and `run/helm_publish.sh`.
-3. `secret-detection` – scans the repo with Gitleaks.
+3. `unit-tests` – runs the unit tests in `tests/`.
+4. `secret-detection` – scans the repo with Gitleaks.
 
 Provide the following CI variables (usually masked/protected) so the jobs can authenticate against Nexus:
 
@@ -85,6 +108,9 @@ For local execution export the same variables or create a `.env` file in the rep
 ## Useful Commands
 
 ```bash
+# Run the unit tests (needs src/requirements.txt installed)
+python3 -m unittest discover -s tests -v
+
 # Build & push the container image
 ./run/build_and_push.sh
 

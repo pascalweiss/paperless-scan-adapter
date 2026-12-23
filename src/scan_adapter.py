@@ -19,7 +19,7 @@ VALIDATION_RETRY_COUNT = int(os.getenv('VALIDATION_RETRY_COUNT', '5'))
 VALIDATION_RETRY_BASE_WAIT_SECONDS = int(os.getenv('VALIDATION_RETRY_BASE_WAIT_SECONDS', '10'))
 UPLOAD_RETRY_COUNT = int(os.getenv('UPLOAD_RETRY_COUNT', '3'))
 UPLOAD_RETRY_BASE_WAIT_SECONDS = int(os.getenv('UPLOAD_RETRY_BASE_WAIT_SECONDS', '5'))
-SCAN_INTERVAL_SECONDS = int(os.getenv('SCAN_INTERVAL_SECONDS', '5'))
+SCAN_INTERVAL_SECONDS = int(os.getenv('SCAN_INTERVAL_SECONDS', '15'))
 # A file this fresh may still be an open write handle on the scanner's side. Opening
 # it here for validation forces Samba to send an SMB2 oplock break to that handle,
 # which the scanner's SMB2 client (see the credit-flow-control quirk documented for
@@ -29,6 +29,9 @@ MIN_FILE_AGE_SECONDS = int(os.getenv('MIN_FILE_AGE_SECONDS', '15'))
 PAPERLESS_API_URL = os.getenv('PAPERLESS_API_URL', 'http://paperless-ngx.paperless-ngx.svc.cluster.local:8000')
 SCAN_FOLDER_PATH = Path(os.getenv('SCAN_FOLDER_PATH', '/mnt/scan/scan'))
 ARCHIVE_FOLDER_PATH = Path(os.getenv('ARCHIVE_FOLDER_PATH', '/mnt/scan/scan/archive'))
+# On the share, so it survives a pod restart, but outside SCAN_FOLDER_PATH, which holds
+# scans only.
+RETRY_STATE_PATH = Path(os.getenv('RETRY_STATE_PATH', '/mnt/scan/.paperless-scan-adapter-state.json'))
 LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO')
 PAPERLESS_ADMIN_USER = os.getenv('PAPERLESS_ADMIN_USER', 'admin')
 PAPERLESS_ADMIN_PASSWORD = os.getenv('PAPERLESS_ADMIN_PASSWORD', '')
@@ -51,9 +54,15 @@ HEARTBEAT_SLICE_SECONDS = int(os.getenv('HEARTBEAT_SLICE_SECONDS', '5'))
 STARTUP_RETRY_BASE_WAIT_SECONDS = int(os.getenv('STARTUP_RETRY_BASE_WAIT_SECONDS', '5'))
 STARTUP_RETRY_MAX_WAIT_SECONDS = int(os.getenv('STARTUP_RETRY_MAX_WAIT_SECONDS', '60'))
 
-# Global retry state to track validation attempts for invalid files
-# Structure: {file_path: {"retry_count": int, "next_retry_time": float}}
+# Global retry state to track validation attempts for invalid files, persisted in
+# RETRY_STATE_PATH. Size and mtime identify the content the attempts were made on: a
+# file whose retries are used up is deleted, so a count must never carry over to a
+# different file that arrived under the same name while the adapter was down.
+# Structure: {file_path: {"retry_count": int, "next_retry_time": float, "size": int, "mtime": float}}
 retry_state: Dict[str, Dict] = {}
+
+# Serialized form of what RETRY_STATE_PATH holds, so an unchanged state is not rewritten.
+persisted_retry_state: Optional[str] = None
 
 # Observed (size, mtime) per file path so we only open a file once its size and
 # mtime have been completely stationary across polls for MIN_FILE_AGE_SECONDS.
@@ -219,14 +228,69 @@ def start_health_server() -> None:
     logger.info(f"Health endpoint listening on :{HEALTH_PORT} (/healthz, /readyz)")
 
 
-def get_pdf_files(folder: Path) -> List[Path]:
-    """Get all PDF files in the folder, sorted by name."""
+def load_retry_state() -> None:
+    """Load the persisted retry state; an unusable file means starting empty."""
     try:
-        pdf_files = sorted(folder.glob('*.pdf'))
-        return pdf_files
-    except Exception as e:
-        logger.error(f"Error scanning folder {folder}: {e}")
-        return []
+        loaded = json.loads(RETRY_STATE_PATH.read_text(encoding='utf-8'))
+        entries = {
+            str(key): {
+                "retry_count": int(entry["retry_count"]),
+                "next_retry_time": float(entry["next_retry_time"]),
+                "size": int(entry["size"]),
+                "mtime": float(entry["mtime"]),
+            }
+            for key, entry in loaded.items()
+        }
+    except FileNotFoundError:
+        logger.info(f"No persisted retry state at {RETRY_STATE_PATH}, starting empty")
+        return
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        logger.warning(f"Ignoring unusable retry state {RETRY_STATE_PATH}: {e!r}")
+        return
+
+    retry_state.clear()
+    retry_state.update(entries)
+    logger.info(f"Loaded retry state for {len(retry_state)} file(s) from {RETRY_STATE_PATH}")
+
+
+def save_retry_state() -> None:
+    """Write the retry state atomically if it changed since the last write.
+
+    A failed write is logged and tried again on the next call. The adapter keeps
+    working from memory, because losing a retry count is not worth stopping for.
+    """
+    global persisted_retry_state
+    serialized = json.dumps(retry_state, indent=2, sort_keys=True)
+    if serialized == persisted_retry_state:
+        return
+
+    temporary = RETRY_STATE_PATH.with_name(RETRY_STATE_PATH.name + '.tmp')
+    try:
+        with open(temporary, 'w', encoding='utf-8') as f:
+            f.write(serialized)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, RETRY_STATE_PATH)
+        persisted_retry_state = serialized
+    except OSError as e:
+        logger.warning(f"Could not persist retry state to {RETRY_STATE_PATH}: {e}")
+
+
+def forget_retry_state_if_changed(file_key: str, st: os.stat_result) -> None:
+    """Drop the retry state of a file that is no longer the one that was validated."""
+    state = retry_state.get(file_key)
+    if state and (state["size"], state["mtime"]) != (st.st_size, st.st_mtime):
+        del retry_state[file_key]
+
+
+def get_pdf_files(folder: Path) -> List[Path]:
+    """Get all PDF files in the folder, sorted by name.
+
+    Raises OSError when the folder cannot be listed. An empty result would read as "all
+    files are gone" and erase their retry state. That rules out glob() on the folder,
+    which reports a missing one as empty.
+    """
+    return sorted(path for path in folder.iterdir() if path.match('*.pdf'))
 
 
 def is_pdf_valid(filepath: Path) -> bool:
@@ -235,33 +299,32 @@ def is_pdf_valid(filepath: Path) -> bool:
     The PDF spec requires the final non-whitespace characters to be ``%%EOF``. Many
     scanners use Windows style ``\r\n`` endings or add trailing whitespace, so we
     trim trailing whitespace before checking for the marker.
+
+    Raises OSError when the file cannot be read, which says nothing about its content
+    and must not count as a failed validation: those end in deletion.
     """
 
-    try:
-        with open(filepath, 'rb') as f:
-            f.seek(0, os.SEEK_END)
-            file_size = f.tell()
+    with open(filepath, 'rb') as f:
+        f.seek(0, os.SEEK_END)
+        file_size = f.tell()
 
-            if file_size == 0:
-                logger.debug(f"PDF invalid (empty file): {filepath.name}")
-                return False
+        if file_size == 0:
+            logger.debug(f"PDF invalid (empty file): {filepath.name}")
+            return False
 
-            chunk_size = min(1024, file_size)
-            f.seek(-chunk_size, os.SEEK_END)
-            tail = f.read()
+        chunk_size = min(1024, file_size)
+        f.seek(-chunk_size, os.SEEK_END)
+        tail = f.read()
 
-        trimmed_tail = tail.rstrip(b"\x00\t\n\r \f")
-        is_valid = trimmed_tail.endswith(b'%%EOF')
+    trimmed_tail = tail.rstrip(b"\x00\t\n\r \f")
+    is_valid = trimmed_tail.endswith(b'%%EOF')
 
-        if is_valid:
-            logger.debug(f"PDF valid: {filepath.name}")
-        else:
-            logger.debug(f"PDF invalid (missing EOF): {filepath.name}")
+    if is_valid:
+        logger.debug(f"PDF valid: {filepath.name}")
+    else:
+        logger.debug(f"PDF invalid (missing EOF): {filepath.name}")
 
-        return is_valid
-    except Exception as e:
-        logger.error(f"Error validating PDF {filepath.name}: {e}")
-        return False
+    return is_valid
 
 
 def retry_validation_with_backoff(filepath: Path) -> bool:
@@ -404,8 +467,12 @@ def move_to_archive(filepath: Path) -> bool:
         return False
 
 
-def process_pdf_file(filepath: Path) -> bool:
-    """Process a single PDF file. Returns True if file was handled (deleted or archived)."""
+def process_pdf_file(filepath: Path, st: os.stat_result) -> bool:
+    """Process a single PDF file, st being its current stat result.
+
+    Returns True if file was handled (deleted or archived). Raises OSError when the
+    file cannot be read; its retry state is then unchanged.
+    """
     file_key = str(filepath)
     current_time = time.time()
 
@@ -417,16 +484,19 @@ def process_pdf_file(filepath: Path) -> bool:
             return False
 
         retry_count = state["retry_count"]
-        if retry_count >= VALIDATION_RETRY_COUNT:
+        exhausted = retry_count >= VALIDATION_RETRY_COUNT
+        if not exhausted:
+            logger.info(f"Attempting validation retry {retry_count + 1}/{VALIDATION_RETRY_COUNT} for: {filepath.name}")
+        if is_pdf_valid(filepath):
+            logger.info(f"File became valid after {retry_count + 1} attempts: {filepath.name}")
+            del retry_state[file_key]
+        elif exhausted:
+            # Only after the check above: the count may come from before a restart, and
+            # this process would otherwise delete a file it never opened.
             logger.warning(f"File exceeded {VALIDATION_RETRY_COUNT} validation retries, deleting: {filepath.name}")
             delete_file(filepath)
             del retry_state[file_key]
             return True
-
-        logger.info(f"Attempting validation retry {retry_count + 1}/{VALIDATION_RETRY_COUNT} for: {filepath.name}")
-        if is_pdf_valid(filepath):
-            logger.info(f"File became valid after {retry_count + 1} attempts: {filepath.name}")
-            del retry_state[file_key]
         else:
             wait_time = VALIDATION_RETRY_BASE_WAIT_SECONDS * (2 ** retry_count)
             state["retry_count"] = retry_count + 1
@@ -443,6 +513,8 @@ def process_pdf_file(filepath: Path) -> bool:
             retry_state[file_key] = {
                 "retry_count": 1,
                 "next_retry_time": current_time + wait_time,
+                "size": st.st_size,
+                "mtime": st.st_mtime,
             }
             logger.info(
                 f"File still invalid, will retry in {wait_time}s "
@@ -497,6 +569,7 @@ def main():
     logger.info("=" * 60)
     logger.info(f"Scan folder: {SCAN_FOLDER_PATH}")
     logger.info(f"Archive folder: {ARCHIVE_FOLDER_PATH}")
+    logger.info(f"Retry state file: {RETRY_STATE_PATH}")
     logger.info(f"Paperless API: {PAPERLESS_API_URL}")
     logger.info(f"Scan interval: {SCAN_INTERVAL_SECONDS}s")
     logger.info(f"Minimum file age before validation: {MIN_FILE_AGE_SECONDS}s")
@@ -525,6 +598,7 @@ def main():
         lambda: authenticate_paperless() is not None,
         description=f"Paperless at {PAPERLESS_API_URL}",
     )
+    load_retry_state()
     logger.info("All dependencies reachable, entering processing loop")
     health.startup_completed()
 
@@ -532,7 +606,12 @@ def main():
     while True:
         try:
             health.beat()
-            pdf_files = get_pdf_files(SCAN_FOLDER_PATH)
+            try:
+                pdf_files = get_pdf_files(SCAN_FOLDER_PATH)
+            except OSError as e:
+                logger.error(f"Error scanning folder {SCAN_FOLDER_PATH}: {e}")
+                sleep_with_heartbeat(SCAN_INTERVAL_SECONDS)
+                continue
 
             # Cleanup retry and observation state for files that no longer exist
             current_file_keys = {str(f) for f in pdf_files}
@@ -541,6 +620,7 @@ def main():
                 for key in keys_to_remove:
                     del state_dict[key]
                     logger.debug(f"Removed state for deleted file: {key}")
+            save_retry_state()
 
             if pdf_files:
                 logger.info(f"Found {len(pdf_files)} PDF file(s) to process")
@@ -575,7 +655,9 @@ def main():
                             "mtime": st.st_mtime,
                             "stable_since": now,
                         }
-                        retry_state.pop(file_key, None)
+                        # The first sighting after a restart lands here too, so the
+                        # state goes only if the content really is different.
+                        forget_retry_state_if_changed(file_key, st)
                         logger.debug(
                             f"Skipping {pdf_file.name}, size/mtime still changing "
                             f"(size={st.st_size}, waiting {MIN_FILE_AGE_SECONDS}s of stability)"
@@ -592,7 +674,13 @@ def main():
                         )
                         continue
 
-                    process_pdf_file(pdf_file)
+                    try:
+                        process_pdf_file(pdf_file, st)
+                    except OSError as e:
+                        logger.error(f"Cannot read {pdf_file.name}, trying again on the next scan: {e}")
+                        continue
+                    # Per file, because the next one may spend minutes in upload retries.
+                    save_retry_state()
             else:
                 logger.debug("No PDF files found")
 
