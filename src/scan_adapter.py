@@ -29,6 +29,12 @@ MIN_FILE_AGE_SECONDS = int(os.getenv('MIN_FILE_AGE_SECONDS', '15'))
 PAPERLESS_API_URL = os.getenv('PAPERLESS_API_URL', 'http://paperless-ngx.paperless-ngx.svc.cluster.local:8000')
 SCAN_FOLDER_PATH = Path(os.getenv('SCAN_FOLDER_PATH', '/mnt/scan/scan'))
 ARCHIVE_FOLDER_PATH = Path(os.getenv('ARCHIVE_FOLDER_PATH', '/mnt/scan/scan/archive'))
+# Uploaded scans, kept for PROCESSED_RETENTION_DAYS. Paperless accepting an upload only means
+# that a consume task was queued, and that task can still lose the document.
+PROCESSED_FOLDER_PATH = Path(os.getenv('PROCESSED_FOLDER_PATH', '/mnt/scan/scan/processed'))
+PROCESSED_RETENTION_DAYS = int(os.getenv('PROCESSED_RETENTION_DAYS', '14'))
+# Scans that never became a valid PDF, kept until someone handles them.
+FAILED_FOLDER_PATH = Path(os.getenv('FAILED_FOLDER_PATH', '/mnt/scan/scan/failed'))
 # On the share, so it survives a pod restart, but outside SCAN_FOLDER_PATH, which holds
 # scans only.
 RETRY_STATE_PATH = Path(os.getenv('RETRY_STATE_PATH', '/mnt/scan/.paperless-scan-adapter-state.json'))
@@ -54,15 +60,24 @@ HEARTBEAT_SLICE_SECONDS = int(os.getenv('HEARTBEAT_SLICE_SECONDS', '5'))
 STARTUP_RETRY_BASE_WAIT_SECONDS = int(os.getenv('STARTUP_RETRY_BASE_WAIT_SECONDS', '5'))
 STARTUP_RETRY_MAX_WAIT_SECONDS = int(os.getenv('STARTUP_RETRY_MAX_WAIT_SECONDS', '60'))
 
+PRUNE_INTERVAL_SECONDS = 3600
+
 # Global retry state to track validation attempts for invalid files, persisted in
 # RETRY_STATE_PATH. Size and mtime identify the content the attempts were made on: a
-# file whose retries are used up is deleted, so a count must never carry over to a
+# file whose retries are used up leaves the scan folder, so a count must never carry over to a
 # different file that arrived under the same name while the adapter was down.
 # Structure: {file_path: {"retry_count": int, "next_retry_time": float, "size": int, "mtime": float}}
+# plus "failure_recorded" once the final failure is counted. Loading drops that key on purpose:
+# the counter restarts at 0 with the process, so the failure has to be counted again.
 retry_state: Dict[str, Dict] = {}
 
 # Serialized form of what RETRY_STATE_PATH holds, so an unchanged state is not rewritten.
 persisted_retry_state: Optional[str] = None
+
+# Files that Paperless accepted but that could not be moved out of the scan folder. In memory
+# only: after a restart such a file is uploaded once more.
+# Structure: {file_path: {"size": int, "mtime": float}}
+uploaded_files: Dict[str, Dict] = {}
 
 # Observed (size, mtime) per file path so we only open a file once its size and
 # mtime have been completely stationary across polls for MIN_FILE_AGE_SECONDS.
@@ -95,6 +110,7 @@ class HealthState:
         self._last_auth_ok_at: Optional[float] = None
         self._uploads = 0
         self._upload_failures = 0
+        self._validation_failures = 0
 
     def beat(self) -> None:
         with self._lock:
@@ -114,6 +130,10 @@ class HealthState:
                 self._uploads += 1
             else:
                 self._upload_failures += 1
+
+    def validation_failure_recorded(self) -> None:
+        with self._lock:
+            self._validation_failures += 1
 
     def snapshot(self) -> Dict:
         """Current state plus the derived verdicts, as one consistent reading."""
@@ -136,6 +156,7 @@ class HealthState:
                 ),
                 "uploads": self._uploads,
                 "upload_failures": self._upload_failures,
+                "validation_failures": self._validation_failures,
                 "scan_folder": str(SCAN_FOLDER_PATH),
             }
 
@@ -164,6 +185,7 @@ METRICS = (
     ('uptime_seconds', 'gauge', 'Seconds since the process started.', 'uptime_seconds'),
     ('uploads_total', 'counter', 'Documents successfully handed to Paperless.', 'uploads'),
     ('upload_failures_total', 'counter', 'Documents archived after the upload failed.', 'upload_failures'),
+    ('validation_failures_total', 'counter', 'Files that failed PDF validation for good.', 'validation_failures'),
 )
 
 
@@ -301,7 +323,7 @@ def is_pdf_valid(filepath: Path) -> bool:
     trim trailing whitespace before checking for the marker.
 
     Raises OSError when the file cannot be read, which says nothing about its content
-    and must not count as a failed validation: those end in deletion.
+    and must not count as a failed validation: those end in the failed folder.
     """
 
     with open(filepath, 'rb') as f:
@@ -444,37 +466,123 @@ def delete_file(filepath: Path) -> bool:
         return False
 
 
-def move_to_archive(filepath: Path) -> bool:
-    """Move file to archive folder."""
+def move_to_folder(filepath: Path, folder: Path) -> bool:
+    """Move a file into a folder on the share, never replacing one that is already there.
+
+    Returns False when the move failed and the file is where it was.
+    """
     try:
-        # Ensure archive folder exists
-        ARCHIVE_FOLDER_PATH.mkdir(parents=True, exist_ok=True)
+        folder.mkdir(parents=True, exist_ok=True)
 
-        destination = ARCHIVE_FOLDER_PATH / filepath.name
+        destination = folder / filepath.name
 
-        # If file already exists in archive, add timestamp
-        if destination.exists():
-            timestamp = time.strftime('%Y%m%d_%H%M%S')
-            stem = filepath.stem
-            suffix = filepath.suffix
-            destination = ARCHIVE_FOLDER_PATH / f"{stem}_{timestamp}{suffix}"
+        # If the name is already taken, add a timestamp, and a number if that is taken too
+        timestamp = time.strftime('%Y%m%d_%H%M%S')
+        attempt = 0
+        while destination.exists():
+            attempt += 1
+            number = f"_{attempt}" if attempt > 1 else ""
+            destination = folder / f"{filepath.stem}_{timestamp}{number}{filepath.suffix}"
 
         filepath.rename(destination)
-        logger.info(f"Moved to archive: {filepath.name} -> {destination.name}")
+        logger.info(f"Moved to {folder.name}: {filepath.name} -> {destination.name}")
         return True
     except Exception as e:
-        logger.error(f"Error moving file to archive {filepath.name}: {e}")
+        logger.error(f"Error moving file to {folder}, {filepath.name}: {e}")
         return False
+
+
+def retain_uploaded_file(filepath: Path, st: os.stat_result) -> bool:
+    """Move an uploaded scan to the retention folder, where prune_processed_files ends it.
+
+    st is the stat result of the content that was uploaded. When the move fails the file
+    stays in the scan folder and is remembered as uploaded, so the next poll repeats the
+    move and not the upload.
+    """
+    file_key = str(filepath)
+    try:
+        current = filepath.stat()
+        if (current.st_size, current.st_mtime) != (st.st_size, st.st_mtime):
+            # An upload can take minutes, and the scanner may reuse the name meanwhile.
+            logger.warning(f"File changed while it was uploaded, treating it as a new scan: {filepath.name}")
+            uploaded_files.pop(file_key, None)
+            return False
+        # The retention period starts now, or a scan that waited out a long Paperless outage
+        # would be pruned right after its upload. Before the move, which keeps the mtime, so
+        # that no file ever lies in the retention folder with its old age.
+        os.utime(filepath)
+        st = filepath.stat()
+        moved = move_to_folder(filepath, PROCESSED_FOLDER_PATH)
+    except OSError as e:
+        logger.error(f"Cannot prepare {filepath.name} for the move to {PROCESSED_FOLDER_PATH}: {e}")
+        moved = False
+
+    if moved:
+        uploaded_files.pop(file_key, None)
+    else:
+        uploaded_files[file_key] = {"size": st.st_size, "mtime": st.st_mtime}
+    return moved
+
+
+def prune_processed_files() -> None:
+    """Delete the scans whose retention period is over.
+
+    Touches PDFs directly in PROCESSED_FOLDER_PATH only. The archive and the failed folder
+    hold scans that never reached Paperless, so nothing is ever deleted there.
+    """
+    cutoff = time.time() - PROCESSED_RETENTION_DAYS * 86400
+    try:
+        files = get_pdf_files(PROCESSED_FOLDER_PATH)
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        logger.error(f"Cannot list {PROCESSED_FOLDER_PATH} for pruning: {e}")
+        return
+
+    for path in files:
+        health.beat()
+        try:
+            expired = path.is_file() and path.stat().st_mtime < cutoff
+        except OSError as e:
+            logger.error(f"Cannot read the age of {path.name}: {e}")
+            continue
+        if expired:
+            delete_file(path)
+
+
+def configuration_errors() -> List[str]:
+    """Settings under which the adapter would lose scans or upload them twice."""
+    errors = []
+    if PROCESSED_RETENTION_DAYS < 1:
+        errors.append(f"PROCESSED_RETENTION_DAYS must be at least 1, not {PROCESSED_RETENTION_DAYS}")
+
+    seen: Dict[str, str] = {}
+    for name, path in (
+        ('SCAN_FOLDER_PATH', SCAN_FOLDER_PATH),
+        ('ARCHIVE_FOLDER_PATH', ARCHIVE_FOLDER_PATH),
+        ('PROCESSED_FOLDER_PATH', PROCESSED_FOLDER_PATH),
+        ('FAILED_FOLDER_PATH', FAILED_FOLDER_PATH),
+    ):
+        other = seen.setdefault(os.path.normpath(path), name)
+        if other != name:
+            errors.append(f"{name} and {other} are the same folder: {path}")
+    return errors
 
 
 def process_pdf_file(filepath: Path, st: os.stat_result) -> bool:
     """Process a single PDF file, st being its current stat result.
 
-    Returns True if file was handled (deleted or archived). Raises OSError when the
+    Returns True if the file was handled and has left the scan folder. Raises OSError when the
     file cannot be read; its retry state is then unchanged.
     """
     file_key = str(filepath)
     current_time = time.time()
+
+    uploaded = uploaded_files.get(file_key)
+    if uploaded:
+        if (uploaded["size"], uploaded["mtime"]) == (st.st_size, st.st_mtime):
+            return retain_uploaded_file(filepath, st)
+        del uploaded_files[file_key]
 
     if file_key in retry_state:
         state = retry_state[file_key]
@@ -492,9 +600,17 @@ def process_pdf_file(filepath: Path, st: os.stat_result) -> bool:
             del retry_state[file_key]
         elif exhausted:
             # Only after the check above: the count may come from before a restart, and
-            # this process would otherwise delete a file it never opened.
-            logger.warning(f"File exceeded {VALIDATION_RETRY_COUNT} validation retries, deleting: {filepath.name}")
-            delete_file(filepath)
+            # this process would otherwise give up on a file it never opened.
+            logger.warning(
+                f"File exceeded {VALIDATION_RETRY_COUNT} validation retries, "
+                f"moving to the failed folder: {filepath.name}"
+            )
+            # Counted once per file, although a failed move brings it back here.
+            if not state.get("failure_recorded"):
+                health.validation_failure_recorded()
+                state["failure_recorded"] = True
+            if not move_to_folder(filepath, FAILED_FOLDER_PATH):
+                return False
             del retry_state[file_key]
             return True
         else:
@@ -524,16 +640,13 @@ def process_pdf_file(filepath: Path, st: os.stat_result) -> bool:
 
     # Attempt upload
     if upload_to_paperless_with_retry(filepath):
-        # Upload successful, delete file
         health.upload_recorded(success=True)
-        delete_file(filepath)
-        return True
+        return retain_uploaded_file(filepath, st)
     else:
         # Upload failed after retries, move to archive
         health.upload_recorded(success=False)
         logger.warning(f"Archiving file after upload failure: {filepath.name}")
-        move_to_archive(filepath)
-        return True
+        return move_to_folder(filepath, ARCHIVE_FOLDER_PATH)
 
 
 def wait_until(condition, description: str) -> None:
@@ -569,6 +682,8 @@ def main():
     logger.info("=" * 60)
     logger.info(f"Scan folder: {SCAN_FOLDER_PATH}")
     logger.info(f"Archive folder: {ARCHIVE_FOLDER_PATH}")
+    logger.info(f"Processed folder: {PROCESSED_FOLDER_PATH} (kept for {PROCESSED_RETENTION_DAYS} days)")
+    logger.info(f"Failed folder: {FAILED_FOLDER_PATH}")
     logger.info(f"Retry state file: {RETRY_STATE_PATH}")
     logger.info(f"Paperless API: {PAPERLESS_API_URL}")
     logger.info(f"Scan interval: {SCAN_INTERVAL_SECONDS}s")
@@ -582,9 +697,15 @@ def main():
     start_health_server()
 
     # A missing password is a configuration error. No amount of retrying fixes it,
-    # so this is the one startup condition that still exits.
+    # and neither does it fix the folder settings below, so these still exit.
     if not PAPERLESS_ADMIN_PASSWORD:
         logger.error("PAPERLESS_ADMIN_PASSWORD not set, this is a configuration error")
+        sys.exit(1)
+
+    errors = configuration_errors()
+    if errors:
+        for error in errors:
+            logger.error(f"Configuration error: {error}")
         sys.exit(1)
 
     # The mount and Paperless may simply not be up yet. Waiting for them is the job,
@@ -602,10 +723,16 @@ def main():
     logger.info("All dependencies reachable, entering processing loop")
     health.startup_completed()
 
+    next_prune_at = time.monotonic()
+
     # Main processing loop
     while True:
         try:
             health.beat()
+            if time.monotonic() >= next_prune_at:
+                next_prune_at = time.monotonic() + PRUNE_INTERVAL_SECONDS
+                prune_processed_files()
+
             try:
                 pdf_files = get_pdf_files(SCAN_FOLDER_PATH)
             except OSError as e:
@@ -615,7 +742,7 @@ def main():
 
             # Cleanup retry and observation state for files that no longer exist
             current_file_keys = {str(f) for f in pdf_files}
-            for state_dict in (retry_state, file_observations):
+            for state_dict in (retry_state, file_observations, uploaded_files):
                 keys_to_remove = [k for k in state_dict.keys() if k not in current_file_keys]
                 for key in keys_to_remove:
                     del state_dict[key]
