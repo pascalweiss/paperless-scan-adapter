@@ -125,7 +125,9 @@ archive or the failed folder and carries on, so the document silently never reac
 Paperless.
 
 A `ClusterIP` Service is enabled by default to give Prometheus a stable target. Nothing
-else talks to this workload.
+else talks to this workload. It sets `publishNotReadyAddresses`, so Prometheus still reaches
+the pod while it is not ready and can read `paperless_scan_adapter_ready 0` instead of
+only seeing a failed scrape.
 
 Both return the full state as JSON, which makes them useful to `curl` by hand:
 
