@@ -6,7 +6,7 @@ image:
   # version lives in Chart.yaml alone. A tag pinned here silently outranks
   # appVersion, which is how chart 0.2.2 shipped while still running the 0.2.1
   # image. Set it only to deliberately run a version other than the chart's.
-  tag: "0.4.0"
+  tag: "0.5.0"
   pullPolicy: Always
 
 imagePullSecrets: []
@@ -75,6 +75,14 @@ config:
 env:
   extraEnv: []
   secretRefs:
+    # A static API token. When it is set, the adapter never logs in with user and password.
+    # Optional, so the chart installs before the Secret exists. A Secret created later is
+    # picked up only by a restart of the pod.
+    - name: PAPERLESS_API_TOKEN
+      secretName: paperless-scan-adapter-api-token
+      secretKey: token
+      optional: true
+    # Used only without PAPERLESS_API_TOKEN.
     - name: PAPERLESS_ADMIN_PASSWORD
       secretName: paperless-admin
       secretKey: password
