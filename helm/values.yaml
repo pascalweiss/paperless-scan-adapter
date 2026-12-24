@@ -6,7 +6,7 @@ image:
   # version lives in Chart.yaml alone. A tag pinned here silently outranks
   # appVersion, which is how chart 0.2.2 shipped while still running the 0.2.1
   # image. Set it only to deliberately run a version other than the chart's.
-  tag: "0.5.0"
+  tag: "0.5.1"
   pullPolicy: Always
 
 imagePullSecrets: []
