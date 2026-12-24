@@ -46,6 +46,7 @@ class RetryStateTestCase(unittest.TestCase):
         scan_adapter.retry_state.clear()
         scan_adapter.uploaded_files.clear()
         scan_adapter.persisted_retry_state = None
+        scan_adapter.cached_token = None
 
     def fail_validation(self, times):
         for _ in range(times):

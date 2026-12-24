@@ -15,11 +15,48 @@ This repository contains the Python based Paperless Scan Adapter together with a
 The chart defaults match the example deployment:
 
 - Configuration values are managed via a ConfigMap (`config.data`) for retry behaviour, target Paperless endpoints and logging.
-- `env.secretRefs` wires `PAPERLESS_ADMIN_PASSWORD` from a Kubernetes Secret (`paperless-admin`, key `password`).
+- `env.secretRefs` wires the Paperless credentials from Kubernetes Secrets, see [Paperless Credentials](#paperless-credentials).
 - Persistence is enabled with an SMB backed `PersistentVolume`/`PersistentVolumeClaim`. Toggle creation with `persistence.enabled` or point at an existing claim via `persistence.existingClaim`.
 - Additional knobs are exposed for image overrides, image pull secrets, resources, and optional namespace/service creation.
 
 Render values with `helm show values ./helm` and override them through your GitOps repository (e.g. Flux `HelmRelease`).
+
+## Paperless Credentials
+
+| Variable | Default Secret, key | Used |
+|---|---|---|
+| `PAPERLESS_API_TOKEN` | `paperless-scan-adapter-api-token`, `token` (optional) | always, when it is set |
+| `PAPERLESS_ADMIN_PASSWORD` | `paperless-admin`, `password` | only without a token, together with `PAPERLESS_ADMIN_USER` |
+
+- **With a token** the adapter never calls `/api/token/`. The token's user needs only the
+  permission to add documents. At startup the token is checked against `/api/statistics/`,
+  where a 403 passes, because it proves that the token is valid.
+- **Without a token** the adapter logs in once, reuses the token it gets, and logs in again
+  only after a 401. When Paperless rejects user and password, the scan moves to the archive
+  folder without retries.
+- **A rejected static token** is logged as an error of its own (`PAPERLESS_API_TOKEN was
+  rejected by Paperless`), without the value. At startup the adapter waits and is not ready.
+  Later the scan moves to the archive folder without retries, and is never pruned there: copy
+  it back into the scan folder once the token is replaced.
+- **A malformed token** (spaces, line breaks or non-ASCII characters inside the value) is a
+  configuration error: the adapter logs that, without the value, and exits at startup.
+- The variables are read at startup, so restart the pod after creating or changing a Secret.
+
+To run without the admin password, override the list, which Helm replaces as a whole:
+
+```yaml
+env:
+  secretRefs:
+    - name: PAPERLESS_API_TOKEN
+      secretName: paperless-scan-adapter-api-token
+      secretKey: token
+```
+
+## Upload Retries
+
+A failed upload is repeated up to `UPLOAD_RETRY_COUNT` times with exponential backoff
+(`UPLOAD_RETRY_BASE_WAIT_SECONDS`), an unreachable Paperless included, and only then moved to
+the archive folder. Scans are handled one after the other, so the ones behind it wait.
 
 ## Polling and Validation Retries
 
@@ -109,7 +146,8 @@ the longest single blocking call (the 60s upload timeout).
 is not a failure, it is a dependency that has not arrived yet. The adapter retries with
 capped exponential backoff and reports `alive` but not `ready` meanwhile. Exiting would
 only hand the same wait back to Kubernetes, inflate the restart counter and delay the
-start by the CrashLoopBackOff. A missing `PAPERLESS_ADMIN_PASSWORD` or an invalid folder
+start by the CrashLoopBackOff. Missing credentials (neither `PAPERLESS_API_TOKEN` nor
+`PAPERLESS_ADMIN_PASSWORD`), a malformed token or an invalid folder
 or retention setting still exits immediately, because no amount of retrying fixes a configuration error.
 
 ## GitLab CI Pipeline

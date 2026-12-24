@@ -39,6 +39,9 @@ FAILED_FOLDER_PATH = Path(os.getenv('FAILED_FOLDER_PATH', '/mnt/scan/scan/failed
 # scans only.
 RETRY_STATE_PATH = Path(os.getenv('RETRY_STATE_PATH', '/mnt/scan/.paperless-scan-adapter-state.json'))
 LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO')
+# A static API token. When it is set, user and password are never used. Stripped, because a
+# trailing newline from the Secret would make it an invalid header value.
+PAPERLESS_API_TOKEN = os.getenv('PAPERLESS_API_TOKEN', '').strip()
 PAPERLESS_ADMIN_USER = os.getenv('PAPERLESS_ADMIN_USER', 'admin')
 PAPERLESS_ADMIN_PASSWORD = os.getenv('PAPERLESS_ADMIN_PASSWORD', '')
 # Paperless versions its REST API through the Accept header (DRF
@@ -74,6 +77,10 @@ retry_state: Dict[str, Dict] = {}
 # Serialized form of what RETRY_STATE_PATH holds, so an unchanged state is not rewritten.
 persisted_retry_state: Optional[str] = None
 
+# Token fetched with user and password, reused until Paperless answers 401. Unused with
+# PAPERLESS_API_TOKEN.
+cached_token: Optional[str] = None
+
 # Files that Paperless accepted but that could not be moved out of the scan folder. In memory
 # only: after a restart such a file is uploaded once more.
 # Structure: {file_path: {"size": int, "mtime": float}}
@@ -91,6 +98,10 @@ logging.basicConfig(
     datefmt='%Y-%m-%d %H:%M:%S'
 )
 logger = logging.getLogger(__name__)
+
+
+class NoUsableToken(Exception):
+    """Paperless rejected the token or the login, so repeating the upload is pointless."""
 
 
 class HealthState:
@@ -368,7 +379,11 @@ def retry_validation_with_backoff(filepath: Path) -> bool:
 
 
 def authenticate_paperless() -> Optional[str]:
-    """Authenticate with Paperless API and return token."""
+    """Authenticate with Paperless API and return token.
+
+    Returns None when Paperless cannot answer right now, which is worth a retry. Raises
+    NoUsableToken when it rejects user and password, which is not.
+    """
     try:
         url = f"{PAPERLESS_API_URL}/api/token/"
         response = requests.post(
@@ -388,14 +403,76 @@ def authenticate_paperless() -> Optional[str]:
             return token
         else:
             logger.error(f"Authentication failed: {response.status_code} - {response.text}")
+            if response.status_code in (400, 401, 403):
+                raise NoUsableToken()
             return None
+    except NoUsableToken:
+        raise
     except Exception as e:
         logger.error(f"Authentication error: {e}")
         return None
 
 
+def paperless_token() -> Optional[str]:
+    """The token to upload with, logging in only when there is none yet.
+
+    Returns None and raises NoUsableToken like authenticate_paperless.
+    """
+    global cached_token
+    if PAPERLESS_API_TOKEN:
+        return PAPERLESS_API_TOKEN
+    if cached_token is None:
+        cached_token = authenticate_paperless()
+    return cached_token
+
+
+def log_static_token_rejected() -> None:
+    logger.error(
+        "PAPERLESS_API_TOKEN was rejected by Paperless (401): the token is invalid or revoked. "
+        "Replace it in its Secret and restart the pod"
+    )
+
+
+def static_token_accepted() -> bool:
+    """Check that Paperless is up and knows PAPERLESS_API_TOKEN.
+
+    A 403 passes: the token is valid, and its user may be allowed to add documents only.
+    """
+    try:
+        response = requests.get(
+            f"{PAPERLESS_API_URL}/api/statistics/",
+            headers={
+                'Authorization': f'Token {PAPERLESS_API_TOKEN}',
+                'Accept': PAPERLESS_ACCEPT_HEADER,
+            },
+            timeout=10
+        )
+    except requests.RequestException as e:
+        logger.error(f"Cannot reach Paperless to check PAPERLESS_API_TOKEN: {e}")
+        return False
+
+    if response.status_code == 401:
+        log_static_token_rejected()
+        return False
+    if response.status_code not in (200, 403):
+        logger.error(f"Checking PAPERLESS_API_TOKEN failed: {response.status_code}")
+        return False
+    health.auth_succeeded()
+    return True
+
+
+def paperless_ready() -> bool:
+    """Whether Paperless is reachable and accepts the configured credentials."""
+    if PAPERLESS_API_TOKEN:
+        return static_token_accepted()
+    try:
+        return paperless_token() is not None
+    except NoUsableToken:
+        return False
+
+
 def upload_file_to_paperless(filepath: Path, token: str) -> bool:
-    """Upload a single file to Paperless."""
+    """Upload a single file to Paperless. Raises NoUsableToken on a 401."""
     try:
         url = f"{PAPERLESS_API_URL}/api/documents/post_document/"
 
@@ -416,12 +493,50 @@ def upload_file_to_paperless(filepath: Path, token: str) -> bool:
         if response.status_code == 200:
             task_id = response.json() if isinstance(response.json(), str) else response.text
             logger.info(f"Upload successful: {filepath.name} (task_id: {task_id})")
+            health.auth_succeeded()
             return True
+        elif response.status_code == 401:
+            raise NoUsableToken()
         else:
             logger.error(f"Upload failed: {response.status_code} - {response.text}")
             return False
+    except NoUsableToken:
+        raise
     except Exception as e:
         logger.error(f"Upload error for {filepath.name}: {e}")
+        return False
+
+
+def upload_with_fresh_login(filepath: Path) -> bool:
+    """Upload once, logging in again and repeating the upload if the cached token expired.
+
+    Returns False when another attempt may help, an unreachable Paperless included. Raises
+    NoUsableToken when the credentials are rejected, which no waiting fixes.
+    """
+    global cached_token
+    token = paperless_token()
+    if not token:
+        return False
+    try:
+        return upload_file_to_paperless(filepath, token)
+    except NoUsableToken:
+        if PAPERLESS_API_TOKEN:
+            log_static_token_rejected()
+            raise
+
+    logger.info("Paperless rejected the cached token (401), logging in again")
+    cached_token = None
+    # Two uploads and a login in a row could outlast HEALTH_STALE_AFTER_SECONDS.
+    health.beat()
+    token = paperless_token()
+    if not token:
+        return False
+    health.beat()
+    try:
+        return upload_file_to_paperless(filepath, token)
+    except NoUsableToken:
+        cached_token = None
+        logger.error("Paperless rejected a token it has just issued (401)")
         return False
 
 
@@ -429,27 +544,19 @@ def upload_to_paperless_with_retry(filepath: Path) -> bool:
     """Upload file to Paperless with retry logic."""
     logger.info(f"Starting upload: {filepath.name}")
 
-    # Authenticate first
-    token = authenticate_paperless()
-    if not token:
-        logger.error("Failed to authenticate with Paperless")
-        return False
-
     # Try upload with exponential backoff
     for attempt in range(UPLOAD_RETRY_COUNT):
-        if upload_file_to_paperless(filepath, token):
-            return True
+        try:
+            if upload_with_fresh_login(filepath):
+                return True
+        except NoUsableToken:
+            logger.error(f"No valid Paperless credentials, giving up on the upload: {filepath.name}")
+            return False
 
         if attempt < UPLOAD_RETRY_COUNT - 1:
             wait_time = UPLOAD_RETRY_BASE_WAIT_SECONDS * (2 ** attempt)
             logger.info(f"Upload retry {attempt + 1}/{UPLOAD_RETRY_COUNT} failed, waiting {wait_time}s")
             sleep_with_heartbeat(wait_time)
-
-            # Re-authenticate for retry
-            token = authenticate_paperless()
-            if not token:
-                logger.error("Failed to re-authenticate for retry")
-                return False
 
     logger.error(f"Upload failed after {UPLOAD_RETRY_COUNT} retries: {filepath.name}")
     return False
@@ -551,8 +658,11 @@ def prune_processed_files() -> None:
 
 
 def configuration_errors() -> List[str]:
-    """Settings under which the adapter would lose scans or upload them twice."""
+    """Settings under which the adapter would lose scans, upload them twice or leak the token."""
     errors = []
+    # requests quotes an invalid header value in its exception, which would log the token.
+    if not (PAPERLESS_API_TOKEN.isascii() and PAPERLESS_API_TOKEN.isprintable()) or ' ' in PAPERLESS_API_TOKEN:
+        errors.append("PAPERLESS_API_TOKEN contains characters that no API token has")
     if PROCESSED_RETENTION_DAYS < 1:
         errors.append(f"PROCESSED_RETENTION_DAYS must be at least 1, not {PROCESSED_RETENTION_DAYS}")
 
@@ -686,6 +796,7 @@ def main():
     logger.info(f"Failed folder: {FAILED_FOLDER_PATH}")
     logger.info(f"Retry state file: {RETRY_STATE_PATH}")
     logger.info(f"Paperless API: {PAPERLESS_API_URL}")
+    logger.info(f"Paperless login: {'static API token' if PAPERLESS_API_TOKEN else 'user and password'}")
     logger.info(f"Scan interval: {SCAN_INTERVAL_SECONDS}s")
     logger.info(f"Minimum file age before validation: {MIN_FILE_AGE_SECONDS}s")
     logger.info(f"Validation retries: {VALIDATION_RETRY_COUNT} (base wait: {VALIDATION_RETRY_BASE_WAIT_SECONDS}s)")
@@ -696,10 +807,13 @@ def main():
     # probe gets an answer while we are still waiting for our dependencies.
     start_health_server()
 
-    # A missing password is a configuration error. No amount of retrying fixes it,
+    # Missing credentials are a configuration error. No amount of retrying fixes it,
     # and neither does it fix the folder settings below, so these still exit.
-    if not PAPERLESS_ADMIN_PASSWORD:
-        logger.error("PAPERLESS_ADMIN_PASSWORD not set, this is a configuration error")
+    if not PAPERLESS_API_TOKEN and not PAPERLESS_ADMIN_PASSWORD:
+        logger.error(
+            "Neither PAPERLESS_API_TOKEN nor PAPERLESS_ADMIN_PASSWORD is set, "
+            "this is a configuration error"
+        )
         sys.exit(1)
 
     errors = configuration_errors()
@@ -716,7 +830,7 @@ def main():
         description=f"scan folder {SCAN_FOLDER_PATH}",
     )
     wait_until(
-        lambda: authenticate_paperless() is not None,
+        paperless_ready,
         description=f"Paperless at {PAPERLESS_API_URL}",
     )
     load_retry_state()
