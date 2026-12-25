@@ -3,6 +3,17 @@ stages:
   - test
   - build
 
+# Never for a failed script. An application that needs the memory displaces a
+# running job (HOMELAB-507), which then ends as runner_system_failure. A
+# job-level `retry:` replaces this one.
+default:
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+      - scheduler_failure
+
 variables:
   IMAGE_NAME: "paperless-scan-adapter"
   TAG: "0.5.1"
